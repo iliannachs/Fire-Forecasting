@@ -1,0 +1,32 @@
+#!/bin/bash
+#SBATCH --job-name=fire_pipeline
+#SBATCH --nodes=1
+#SBATCH --ntasks=1
+#SBATCH --cpus-per-task=4
+#SBATCH --mem=32G
+#SBATCH --time=2-00:00:00
+#SBATCH --output=logs/%x_%j.out
+#SBATCH --error=logs/%x_%j.err
+# Add your account/partition if your cluster needs them, e.g.:
+# #SBATCH --partition=rome
+# #SBATCH --account=<project>
+#
+# Usage (from the repository root):
+#   sbatch submit_pipeline                     # uses settings.py
+#   sbatch submit_pipeline settings_sib4       # or settings_sib4.py
+#
+# The logs/ folder must exist before submitting:  mkdir -p logs
+
+set -euo pipefail
+
+# Activate your Python environment here (edit to match your setup), e.g.:
+# module load 2023 Python/3.11.3-GCCcore-12.3.0
+# source "$HOME/venvs/fire/bin/activate"
+
+SETTINGS="${1:-settings}"
+cd "${SLURM_SUBMIT_DIR:-$(dirname "$0")}"
+
+echo "Settings: ${SETTINGS}"
+echo "Started:  $(date)"
+python -u exec/run_pipeline.py "${SETTINGS}"
+echo "Finished: $(date)"
