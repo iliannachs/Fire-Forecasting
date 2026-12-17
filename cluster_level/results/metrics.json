@@ -1,0 +1,38 @@
+{
+  "train": {
+    "cluster_model": {
+      "r2": 0.7943441852730468,
+      "rmse_ha": 41624.2558243006
+    },
+    "pixel_model": {
+      "r2": 0.6488698731166263,
+      "rmse_ha": 54388.86953460576
+    }
+  },
+  "test": {
+    "cluster_model": {
+      "r2": 0.531040857190336,
+      "rmse_ha": 44522.31654828922
+    },
+    "pixel_model": {
+      "r2": 0.4134891585123269,
+      "rmse_ha": 49790.70454425137
+    }
+  },
+  "target": {
+    "year": 2025,
+    "observed_ha": 462640.4980625368,
+    "cluster_prediction_ha": 216486.03125,
+    "pixel_prediction_ha": 158681.28566
+  },
+  "forward_validation": {
+    "cluster_model": {
+      "r2": 0.3478351465555708,
+      "rmse_ha": 56618.70864850159
+    },
+    "cluster_skill_vs_training_mean": 0.43613128475584073,
+    "pixel_model_r2": -0.0211205253855997,
+    "pixel_model_rmse_ha": 70846.7231510685,
+    "pixel_model_skill_vs_training_mean": 0.1171282602586911
+  }
+}

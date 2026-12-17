@@ -28,6 +28,28 @@ def seasonal_agg(da, months, agg="mean"):
     return out
 
 
+def monthly_aggregate(da, agg="mean"):
+    """Reduce sub-monthly values to one value per calendar month."""
+    tname = get_time_name(da)
+    periods = pd.DatetimeIndex(da[tname].values).to_period("M")
+    values = []
+    for period in sorted(periods.unique()):
+        indices = np.flatnonzero(periods == period)
+        subset = da.isel({tname: indices})
+        if agg == "sum":
+            value = subset.sum(tname, skipna=True)
+        else:
+            value = subset.mean(tname, skipna=True)
+        value.attrs = da.attrs.copy()
+        values.append(value.expand_dims(time=[period.to_timestamp()]))
+    if not values:
+        raise ValueError("Cannot aggregate an empty time series.")
+    result = xr.concat(values, dim="time")
+    result.name = da.name
+    result.attrs = da.attrs.copy()
+    return result
+
+
 def parse_label(label):
     """'cwt_stem_enf' -> ('cwt_stem', 'enf')."""
     parts = label.split("_")
@@ -353,6 +375,78 @@ class Preprocessor:
         print("SiB4 predictors:", list(sib_yearly.keys()))
         return sib_yearly
 
+    def monthly_predictor_fields(self, years, months):
+        """Return monthly predictor fields on the burned-area grid for diagnostics."""
+        s = self.s
+        if self.burn_05 is None:
+            self.burned_area_grid()
+
+        years = set(map(int, years))
+        months = set(map(int, months))
+        year_values = sorted(years)
+        month_values = sorted(months)
+        fields = {}
+
+        met_specs = s.ERA5_PREDICTORS
+        needed_met = {spec.get("variable", name) for name, spec in met_specs.items()}
+        ds_era = self.reader.read_era5(needed_met)
+        try:
+            for name, spec in met_specs.items():
+                variable = spec.get("variable", name)
+                raw = ds_era[variable]
+                time_name = get_time_name(raw)
+                keep = (
+                    raw[time_name].dt.year.isin(year_values)
+                    & raw[time_name].dt.month.isin(month_values)
+                )
+                da = monthly_aggregate(
+                    raw.sel({time_name: keep}), spec.get("agg", "mean")
+                )
+                da = da.rename({"latitude": "lat", "longitude": "lon"})
+                da = self._align_to_burn_grid(da.sortby("lat").sortby("lon")).load()
+                fields[name] = da
+        finally:
+            ds_era.close()
+
+        if s.USE_SIB4:
+            sib_specs = s.SIB4_PREDICTORS_BY_CLUSTER.get(s.CLUSTER_TO_MODEL, {})
+            needed_sib = {
+                parse_label(spec.get("variable", name))[0]
+                for name, spec in sib_specs.items()
+            }
+            ds_sib, pft_lookup = self.reader.read_sib4(needed_sib)
+            try:
+                for name, spec in sib_specs.items():
+                    label = spec.get("variable", name)
+                    sib_var, pft_code = parse_label(label)
+                    if sib_var not in ds_sib or pft_code not in pft_lookup:
+                        raise ValueError(
+                            f"SiB4 predictor {label}: variable or PFT code unavailable"
+                        )
+                    source_units = ds_sib[sib_var].attrs.get("units")
+                    da_land = build_pft_field_from_nlu(
+                        ds_sib, sib_var, pft_lookup[pft_code]
+                    )
+                    da_grid = to_latlon_grid(da_land, ds_sib).sel(
+                        lon=slice(s.IBERIA_LON_MIN, s.IBERIA_LON_MAX),
+                        lat=slice(s.IBERIA_LAT_MIN, s.IBERIA_LAT_MAX),
+                    ).sortby("lat").sortby("lon")
+                    time_name = get_time_name(da_grid)
+                    keep = (
+                        da_grid[time_name].dt.year.isin(year_values)
+                        & da_grid[time_name].dt.month.isin(month_values)
+                    )
+                    da = monthly_aggregate(
+                        da_grid.sel({time_name: keep}), spec.get("agg", "mean")
+                    )
+                    if source_units:
+                        da.attrs["units"] = f"{source_units} x land-unit area"
+                    fields[name] = self._align_to_burn_grid(da).load()
+            finally:
+                ds_sib.close()
+
+        return fields
+
     # ------------------------------------------------------------
     # 5. Pixel tables
     # ------------------------------------------------------------
@@ -406,11 +500,8 @@ class Preprocessor:
             )
         return df
 
-    def prepare(self):
-        """
-        Runs all preprocessing steps and returns
-        (df_train, df_test, df_eval, feature_cols).
-        """
+    def prepare_fields(self):
+        """Prepare the annual fields and fixed cluster map used by the model."""
         s = self.s
         self.burned_area_grid()
         self.fire_clusters()
@@ -426,6 +517,12 @@ class Preprocessor:
         feature_cols = list(predictors.keys())
         if not feature_cols:
             raise ValueError("No predictors selected in settings.py.")
+        return predictors
+
+    def prepare_tables(self, predictors):
+        """Build the model tables from prepared fields."""
+        s = self.s
+        feature_cols = list(predictors)
 
         df_train = self._build_pixel_table(set(s.TRAIN_YEARS), predictors, feature_cols)
         df_test = self._build_pixel_table(set(s.TEST_YEARS), predictors, feature_cols)
@@ -440,3 +537,147 @@ class Preprocessor:
         print("Evaluation:", len(df_eval))
 
         return df_train, df_test, df_eval, feature_cols
+
+    def prepare(self):
+        """Run preprocessing and return training, test and evaluation tables."""
+        return self.prepare_tables(self.prepare_fields())
+
+    def diagnostic_fields(self, predictors):
+        """Mask model fields where the source contained no valid observations."""
+        s = self.s
+        years = list(s.DIAGNOSTICS_REFERENCE_YEARS) + [s.DIAGNOSTICS_COMPARISON_YEAR]
+        if not s.DIAGNOSTICS_REFERENCE_YEARS or len(set(years)) != len(years):
+            raise ValueError("Diagnostic reference years must be nonempty and all years unique.")
+        fields = {"burned_area": self.burn_05, **predictors}
+        if len(fields) != len(predictors) + 1:
+            raise ValueError("Predictor name 'burned_area' conflicts with the target.")
+        for name, field in fields.items():
+            available = set(field.time.dt.year.values.tolist())
+            missing = sorted(set(years) - available)
+            if missing:
+                raise ValueError(f"Diagnostic field {name!r} is missing years: {missing}")
+
+        domain = self._domain_key()
+        burn_key = {
+            **domain, "modis": [str(p) for p in s.MODIS_PATHS],
+            "res": s.GRID_RESOLUTION, "months": list(s.TARGET_FIRE_MONTHS),
+        }
+
+        def burn_validity():
+            burn = self.reader.read_modis_burn_date()
+            res = s.GRID_RESOLUTION
+            lat_edges = np.arange(s.IBERIA_LAT_MIN, s.IBERIA_LAT_MAX + res, res)
+            lon_edges = np.arange(s.IBERIA_LON_MIN, s.IBERIA_LON_MAX + res, res)
+            lat_centers = lat_edges[:-1] + res / 2
+            lon_centers = lon_edges[:-1] + res / 2
+            masks = []
+            for year in years:
+                season = burn.sel(time=(burn.time.dt.year == year)
+                                  & burn.time.dt.month.isin(s.TARGET_FIRE_MONTHS))
+                if not season.time.size:
+                    raise ValueError(f"MODIS has no target-season data for {year}.")
+                valid = np.isfinite(season).any("time")
+                valid = valid.groupby_bins("lon", lon_edges, labels=lon_centers).sum()
+                valid = valid.groupby_bins("lat", lat_edges, labels=lat_centers).sum()
+                valid = valid.rename({"lat_bins": "lat", "lon_bins": "lon"})
+                masks.append((valid > 0).assign_coords(
+                    time=pd.Timestamp(f"{year}-01-01")
+                ).expand_dims("time"))
+            return xr.concat(masks, dim="time").sortby("lat").sortby("lon").load()
+
+        burn_key["diagnostic_years"] = years
+        masks = {"burned_area": self.cache.get_or_compute(
+            "diagnostic_modis_valid", burn_key, burn_validity
+        )}
+        metadata = {"burned_area": {
+            "units": "ha", "months": list(s.TARGET_FIRE_MONTHS),
+            "aggregation": "burned once per season",
+        }}
+
+        era_specs = s.ERA5_PREDICTORS
+        ds_era = self.reader.read_era5(
+            {spec.get("variable", name) for name, spec in era_specs.items()}
+        ) if era_specs else None
+        for name, spec in era_specs.items():
+            var = spec.get("variable", name)
+            source = ds_era[var]
+            tname = get_time_name(source)
+            season = source.sel({tname: source[tname].dt.month.isin(spec["months"])
+                                 & source[tname].dt.year.isin(years)})
+            missing = sorted(set(years) - set(season[tname].dt.year.values.tolist()))
+            if missing:
+                raise ValueError(f"ERA5 source {name!r} is missing seasonal years: {missing}")
+            valid = np.isfinite(season).groupby(season[tname].dt.year).any(tname)
+            valid = valid.rename({"year": "time", "latitude": "lat", "longitude": "lon"})
+            valid = valid.assign_coords(time=pd.to_datetime(valid.time.values, format="%Y"))
+            masks[name] = self._align_to_burn_grid(valid.sortby("lat").sortby("lon")).load()
+            unit_source = ds_era["t2m"] if var == "tmax" else (
+                ds_era["u10"] if var == "windspeed" else source
+            )
+            units = "kPa" if var == "vpd" else unit_source.attrs.get("units", "units unavailable")
+            metadata[name] = {
+                "units": units, "months": list(spec["months"]),
+                "aggregation": spec.get("agg", "mean"), "source_variable": var,
+            }
+
+        if s.USE_SIB4:
+            specs = s.SIB4_PREDICTORS_BY_CLUSTER[s.CLUSTER_TO_MODEL]
+            needed = {parse_label(spec.get("variable", name))[0]
+                      for name, spec in specs.items()}
+            ds_sib, lookup = self.reader.read_sib4(needed)
+            land = ((ds_sib["latsib"] >= s.IBERIA_LAT_MIN)
+                    & (ds_sib["latsib"] <= s.IBERIA_LAT_MAX)
+                    & (ds_sib["lonsib"] >= s.IBERIA_LON_MIN)
+                    & (ds_sib["lonsib"] <= s.IBERIA_LON_MAX))
+            ds_sib = ds_sib.isel(landpoints=np.flatnonzero(land.values))
+            if not ds_sib.sizes["landpoints"]:
+                raise ValueError("No SiB4 land points found in the diagnostic domain.")
+            for name, spec in specs.items():
+                label = spec.get("variable", name)
+                var, pft = parse_label(label)
+                if var not in ds_sib or pft not in lookup:
+                    raise ValueError(f"SiB4 predictor {label}: variable or PFT code unavailable")
+                source = mask_fill_values(ds_sib[var])
+
+                def sib_validity(source=source, pft=pft, label=label,
+                                 months=list(spec["months"])):
+                    tname = get_time_name(source)
+                    season = source.sel({tname: source[tname].dt.month.isin(months)
+                                         & source[tname].dt.year.isin(years)})
+                    missing = sorted(set(years) - set(season[tname].dt.year.values.tolist()))
+                    if missing:
+                        raise ValueError(
+                            f"SiB4 source {label!r} is missing seasonal years: {missing}"
+                        )
+                    valid = (np.isfinite(season) & np.isfinite(ds_sib["lu_area"])
+                             & (ds_sib["lu_area"] > 0)
+                             & (ds_sib["lu_pref"] == lookup[pft])).any("nlu")
+                    valid = valid.groupby(valid[tname].dt.year).any(tname)
+                    valid = valid.rename({"year": "time"})
+                    valid = valid.assign_coords(
+                        time=pd.to_datetime(valid.time.values, format="%Y")
+                    )
+                    valid = to_latlon_grid(valid, ds_sib).fillna(False).astype(bool)
+                    return self._align_to_burn_grid(valid).load()
+
+                key = {
+                    **domain, "sib4_dir": str(s.SIB4_DIR),
+                    "pattern": s.SIB4_FILE_PATTERN, "label": label,
+                    "months": list(spec["months"]), "diagnostic_years": years,
+                    "grid": [list(map(float, self.burn_05.lat.values)),
+                             list(map(float, self.burn_05.lon.values))],
+                }
+                masks[name] = self.cache.get_or_compute(f"diagnostic_sib4_{name}_valid",
+                                                        key, sib_validity)
+                metadata[name] = {
+                    "units": source.attrs.get("units", "units unavailable"),
+                    "months": list(spec["months"]), "aggregation": spec.get("agg", "mean"),
+                    "source_variable": label,
+                }
+
+        for name, field in fields.items():
+            missing = sorted(set(years) - set(masks[name].time.dt.year.values.tolist()))
+            if missing:
+                raise ValueError(f"Diagnostic source {name!r} is missing years: {missing}")
+            fields[name] = field.where(masks[name])
+        return fields, metadata

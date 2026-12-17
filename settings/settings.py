@@ -10,14 +10,15 @@ Run with:   python exec/run_pipeline.py
 """
 from pathlib import Path
 
+from exec.naming import build_experiment_name
+
 # ============================================================
 # 1. EXPERIMENT NAME AND OUTPUT LOCATIONS
 # ============================================================
 
-# Name of this experiment. Results (model, tables, plots, settings snapshot)
-# are stored in  outputs/experiments/<EXPERIMENT_NAME>/cluster_<N>/.
-# Use a descriptive name, e.g. "era5_only" or "era5_plus_sib4_biomass".
-EXPERIMENT_NAME = "era5_baseline"
+# Set a name to override the generated experiment name, or leave None to
+# construct it from the driver, predictors, search, folds, metric, and trials.
+MANUAL_EXPERIMENT_NAME = None
 
 # Everything is relative to the folder containing this file, so the repository
 # can be cloned anywhere.
@@ -58,8 +59,8 @@ IBERIA_LON_MIN, IBERIA_LON_MAX = -10.5, 4.5
 IBERIA_LAT_MIN, IBERIA_LAT_MAX = 36.5, 44.5
 GRID_RESOLUTION = 0.5                      # degrees (burned-area target grid)
 
-YEARS_TARGET = list(range(2000, 2026))
-TRAIN_YEARS = list(range(2000, 2020))
+YEARS_TARGET = list(range(2001, 2026))
+TRAIN_YEARS = list(range(2001, 2020))
 TEST_YEARS = list(range(2020, 2025))
 EVALUATION_YEAR = 2025
 
@@ -106,8 +107,8 @@ ERA5_PREDICTORS = {
     "d2m": {"months": JJA, "agg": "mean"},
     "tp": {"months": JJA, "agg": "sum"},
     "windspeed": {"months": JJA, "agg": "mean"},
-    # "tmax": {"months": JJA, "agg": "mean"},
-    # "vpd": {"months": JJA, "agg": "mean"},
+    # "tmax": {"months": JJA, "agg": "mean"}, # is the same as t2m on monthly means
+    "vpd": {"months": JJA, "agg": "mean"},
 }
 
 # ------------------------------------------------------------
@@ -192,9 +193,9 @@ PARAM_DISTRIBUTIONS = {
 # Non-overlapping, chronological validation blocks: (fit years, validation years).
 # Candidates are ranked on the annual-total R2 of the validation years.
 VALIDATION_FOLDS = [
-    (list(range(2000, 2014)), list(range(2014, 2016))),
-    (list(range(2000, 2016)), list(range(2016, 2018))),
-    (list(range(2000, 2018)), list(range(2018, 2020))),
+    (list(range(2001, 2014)), list(range(2014, 2016))),
+    (list(range(2001, 2016)), list(range(2016, 2018))),
+    (list(range(2001, 2018)), list(range(2018, 2020))),
 ]
 
 # Maximum number of training rows per validation fit (sampled evenly per year).
@@ -214,7 +215,7 @@ MAX_ROWS_PER_FOLD = 150_000
 #                      neighbours on either side. The 20 out-of-fold annual totals
 #                      are pooled into ONE R2 (VALIDATION_FOLDS is not used).
 #                      Costs one fit per training year per candidate.
-TUNING_SCHEME = "leave_one_year_out"
+TUNING_SCHEME = "yearly_forward"
 # Metric used to rank candidates: "annual_r2" (higher is better) or
 # "annual_rmse" (lower is better, no variance denominator).
 TUNING_METRIC = "annual_r2"
@@ -236,3 +237,102 @@ PERMUTATION_N_REPEATS = 5
 # SHAP analysis of the final model on the TEST years: beeswarm summary plot,
 # mean |SHAP| bar plot and shap_values.csv in the experiment folder.
 RUN_SHAP = True
+
+RUN_DATA_DIAGNOSTICS = False
+DIAGNOSTICS_REFERENCE_YEARS = list(range(2001, 2025))
+DIAGNOSTICS_COMPARISON_YEAR = 2025
+
+# ============================================================
+# 8. SEAS5 SEASONAL FORECAST (optional stage after training)
+# ============================================================
+# When True, the trained model is applied to every SEAS5 ensemble member of the
+# initialisations below. Outputs: <experiment folder>/seas5_<initialisation>/.
+RUN_SEAS5_FORECAST = False
+
+FORECAST_YEAR = 2025
+FORECAST_ENSEMBLES = [f"{i:02d}" for i in range(51)]
+
+# Observed years used to rank forecast totals; exclude the forecast year.
+FORECAST_CLIM_YEARS = list(range(2001, 2025))
+PERCENTILE_BINS = [0, 10, 25, 50, 75, 90, 100]
+PERCENTILE_LABELS = ["0-10", "10-25", "25-50", "50-75", "75-90", "90-100"]
+
+# SEAS5 meteorology (bias-corrected, 0.5 deg, one file per month and member).
+# Placeholders: {year} {month} {lead} {ens}
+SEAS5_ROOT = Path("/projects/0/ctdas/ruben/forecast/data/seas_processed/eu/2025")
+SEAS5_FILE_PATTERN = "{month:02d}/lt{lead}/det_EQM/seas_0.5deg_lt{lead}_ens{ens}_{year}{month:02d}.nc"
+
+# SEAS5-driven SiB4 output, same qsib_*.lu.qp3.nc format as the historical run.
+SIB4_FORECAST_FILE_PATTERN = "qsib_{year}{month:02d}_ens{ens}.lu.qp3.nc"
+
+# Initialisations to run. 'leads' maps each forecast month to its SEAS5 lead time.
+SEAS5_INITIALISATIONS = {
+    "feb2025": {
+        "init_month": 2,
+        "leads": {6: 5, 7: 6, 8: 7},
+        "sib4_dir": Path("/projects/0/ctdas/ruben/forecast/sib/run_global/run/output/"
+                         "EU/sib4_seas_202502_202508_22894176/all"),
+        "sib4_pre_season_from_forecast": False,
+    },
+    "jun2025": {
+        "init_month": 6,
+        "leads": {6: 1, 7: 2, 8: 3},
+        "sib4_dir": Path("/projects/0/ctdas/ruben/forecast/sib/run_global/run/output/"
+                         "EU/sib4_seas_202506_202508_22343142/all"),
+        "sib4_pre_season_from_forecast": False,
+    },
+}
+
+# Raw SEAS5 variable names tried per ERA5 base variable (first match wins).
+SEAS5_VARIABLES = {
+    "t2m": ["tm", "t2m"],
+    "d2m": ["d2m"],
+    "tp": ["tp"],
+    "windspeed": ["spdm", "windspeed"],
+}
+
+# Multiplicative factors from SEAS5 units to ERA5 units.
+SEAS5_UNIT_FACTORS = {"tp": 1.0}
+
+# 'monthly_mean' : tmax = monthly mean t2m; 'daily_max' : mean of daily maxima.
+SEAS5_TMAX = "monthly_mean"
+
+EXPERIMENT_NAME = build_experiment_name(globals())
+
+print("Settings:")
+for key in (
+    "EXPERIMENT_NAME",
+    "RUN_SEAS5_FORECAST",
+    "USE_SIB4",
+    "OVERWRITE_CACHE",
+    "OVERWRITE_MODEL",
+    "CLUSTER_TO_MODEL",
+    "TRAIN_YEARS",
+    "TEST_YEARS",
+    "EVALUATION_YEAR",
+    "TARGET_FIRE_MONTHS",
+    "ERA5_PREDICTORS",
+    "SEARCH_METHOD",
+    "N_PARAMETER_CANDIDATES",
+    "TUNING_SCHEME",
+    "TUNING_METRIC",
+    "RUN_SHAP",
+    "RUN_DATA_DIAGNOSTICS",
+):
+    if key == "SEARCH_METHOD" and key not in globals():
+        print(" > SEARCH_METHOD: 'random' (default)")
+    else:
+        print(f" > {key}: {globals()[key]!r}")
+
+if RUN_SEAS5_FORECAST:
+    for key in (
+        "FORECAST_YEAR", "FORECAST_ENSEMBLES", "FORECAST_CLIM_YEARS",
+        "PERCENTILE_BINS", "PERCENTILE_LABELS", "SEAS5_ROOT",
+        "SEAS5_FILE_PATTERN", "SIB4_FORECAST_FILE_PATTERN",
+        "SEAS5_INITIALISATIONS", "SEAS5_VARIABLES", "SEAS5_UNIT_FACTORS",
+        "SEAS5_TMAX",
+    ):
+        print(f" > {key}: {globals()[key]!r}")
+
+if USE_SIB4:
+    print(f" > SIB4_PREDICTORS: {SIB4_PREDICTORS_BY_CLUSTER[CLUSTER_TO_MODEL]!r}")

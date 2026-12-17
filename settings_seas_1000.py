@@ -1,23 +1,23 @@
 """
-Central settings for the Fire-Forecasting-modular pipeline.
+Hyperopt experiment with yearly-forward annual RMSE tuning.
 
 ALL paths, predictor choices and numerical/model settings live in this file.
 Only UPPERCASE names are read by the pipeline and stored in the experiment
-folder as a settings snapshot. Values are copied 1:1 from the original
-baseline_code_JJA*.py scripts unless stated otherwise.
+folder as a settings snapshot. Based on settings_baseline.py.
 
-Run with:   python exec/run_pipeline.py
+Run with:   python exec/run_pipeline.py settings_test
 """
 from pathlib import Path
+
+from exec.naming import build_experiment_name
 
 # ============================================================
 # 1. EXPERIMENT NAME AND OUTPUT LOCATIONS
 # ============================================================
 
-# Name of this experiment. Results (model, tables, plots, settings snapshot)
-# are stored in  outputs/experiments/<EXPERIMENT_NAME>/cluster_<N>/.
-# Use a descriptive name, e.g. "era5_only" or "era5_plus_sib4_biomass".
-EXPERIMENT_NAME = "era5_plus_sib4"
+# Set a name to override the generated experiment name, or leave None to
+# construct it from the driver, predictors, search, folds, metric, and trials.
+MANUAL_EXPERIMENT_NAME = None
 
 # Everything is relative to the folder containing this file, so the repository
 # can be cloned anywhere.
@@ -32,7 +32,7 @@ OVERWRITE_CACHE = False
 
 # A stored trained model / hyperparameter search of the experiment is reused
 # when present. Set True to retune and retrain and overwrite them.
-OVERWRITE_MODEL = False
+OVERWRITE_MODEL = True
 
 # ============================================================
 # 2. INPUT DATA (edit these for your own system)
@@ -45,7 +45,7 @@ MODIS_PATHS = [DATA_DIR / "MODIS_2000_2010.nc", DATA_DIR / "MODIS_2010_2025.nc"]
 # Historical SiB4-ERA5 output (monthly *.lu.qp3.nc files); only read when
 # USE_SIB4 = True.
 SIB4_DIR = Path(
-    "/projects/0/ctdas/ruben/forecast/sib/run_global/run/output/"
+    "/projects/0/ctdas/ruben/forecast/sib/run_global/run/output/EU/"
     "ERA_IC_ERA_driver/sib_era_2000_2025_fires"
 )
 SIB4_FILE_PATTERN = "qsib_*.lu.qp3.nc"
@@ -58,8 +58,8 @@ IBERIA_LON_MIN, IBERIA_LON_MAX = -10.5, 4.5
 IBERIA_LAT_MIN, IBERIA_LAT_MAX = 36.5, 44.5
 GRID_RESOLUTION = 0.5                      # degrees (burned-area target grid)
 
-YEARS_TARGET = list(range(2000, 2026))
-TRAIN_YEARS = list(range(2000, 2020))
+YEARS_TARGET = list(range(2001, 2026))
+TRAIN_YEARS = list(range(2001, 2020))
 TEST_YEARS = list(range(2020, 2025))
 EVALUATION_YEAR = 2025
 
@@ -106,7 +106,7 @@ ERA5_PREDICTORS = {
     "d2m": {"months": JJA, "agg": "mean"},
     "tp": {"months": JJA, "agg": "sum"},
     "windspeed": {"months": JJA, "agg": "mean"},
-    "tmax": {"months": JJA, "agg": "mean"},
+    # "tmax": {"months": JJA, "agg": "mean"},
     "vpd": {"months": JJA, "agg": "mean"},
 }
 
@@ -127,12 +127,10 @@ SIB4_PREDICTORS_BY_CLUSTER = {
         "cwt_stem_shb": {"months": [4, 5], "agg": "mean"},
         "cwt_leaf_enf": {"months": [4, 5], "agg": "mean"},
         "pool_leaf_enf": {"months": [4, 5], "agg": "mean"},
-        
         # soil
         "rsoil_c3g": {"months": JJA, "agg": "mean"},
         "rsoil_enf": {"months": JJA, "agg": "mean"},
         "rsoil_shb": {"months": JJA, "agg": "mean"},
-        
         # hydrology
         "ect_dbg": {"months": JJA, "agg": "mean"},
         "ecmass_dbg": {"months": JJA, "agg": "mean"},
@@ -177,26 +175,28 @@ SIB4_PREDICTORS_BY_CLUSTER = {
 # ============================================================
 
 RANDOM_STATE = 42
-N_PARAMETER_CANDIDATES = 40               # randomly sampled combinations
+SEARCH_METHOD = "hyperopt"                  # "random" or "hyperopt"
+N_PARAMETER_CANDIDATES = 1000                # total Hyperopt trials
 
+# Commented parameters use the installed XGBoost version's defaults.
 PARAM_DISTRIBUTIONS = {
-    "n_estimators": [200, 400, 600, 800, 1000],
+    # "n_estimators": [200, 400, 600, 800, 1000],
     "max_depth": [2, 3, 4, 5, 6, 8],
     "learning_rate": [0.01, 0.02, 0.03, 0.05, 0.08, 0.1],
     "min_child_weight": [1, 3, 5, 7, 10],
     "subsample": [0.6, 0.75, 0.85, 1.0],
     "colsample_bytree": [0.6, 0.75, 0.85, 1.0],
-    "gamma": [0, 0.05, 0.1, 0.2, 0.5],
-    "reg_alpha": [0, 0.001, 0.01, 0.1, 1.0],
-    "reg_lambda": [1, 2, 5, 10, 20],
+    # "gamma": [0, 0.05, 0.1, 0.2, 0.5],
+    # "reg_alpha": [0, 0.001, 0.01, 0.1, 1.0],
+    # "reg_lambda": [1, 2, 5, 10, 20],
 }
 
-# Non-overlapping, chronological validation blocks: (fit years, validation years).
-# Candidates are ranked on the annual-total R2 of the validation years.
+# Non-overlapping validation blocks for the original and pooled schemes.
+# The yearly-forward scheme below constructs its own folds.
 VALIDATION_FOLDS = [
-    (list(range(2000, 2014)), list(range(2014, 2016))),
-    (list(range(2000, 2016)), list(range(2016, 2018))),
-    (list(range(2000, 2018)), list(range(2018, 2020))),
+    (list(range(2001, 2014)), list(range(2014, 2016))),
+    (list(range(2001, 2016)), list(range(2016, 2018))),
+    (list(range(2001, 2018)), list(range(2018, 2020))),
 ]
 
 # Maximum number of training rows per validation fit (sampled evenly per year).
@@ -216,10 +216,10 @@ MAX_ROWS_PER_FOLD = 150_000
 #                      neighbours on either side. The 20 out-of-fold annual totals
 #                      are pooled into ONE R2 (VALIDATION_FOLDS is not used).
 #                      Costs one fit per training year per candidate.
-TUNING_SCHEME = "leave_one_year_out"
+TUNING_SCHEME = "yearly_forward"
 # Metric used to rank candidates: "annual_r2" (higher is better) or
 # "annual_rmse" (lower is better, no variance denominator).
-TUNING_METRIC = "annual_r2"
+TUNING_METRIC = "annual_rmse"
 # Only used by "yearly_forward".
 TUNING_FIRST_VALIDATION_YEAR = 2010
 # Only used by "leave_one_year_out": years excluded from the fit on each side of
@@ -238,3 +238,88 @@ PERMUTATION_N_REPEATS = 5
 # SHAP analysis of the final model on the TEST years: beeswarm summary plot,
 # mean |SHAP| bar plot and shap_values.csv in the experiment folder.
 RUN_SHAP = True
+
+RUN_DATA_DIAGNOSTICS = False
+DIAGNOSTICS_REFERENCE_YEARS = list(range(2001, 2025))
+DIAGNOSTICS_COMPARISON_YEAR = 2025
+
+# Optional SEAS5 seasonal forecast stage.
+RUN_SEAS5_FORECAST = True
+
+FORECAST_YEAR = 2025
+FORECAST_ENSEMBLES = [f"{i:02d}" for i in range(51)]
+
+# Observed years used to rank forecast totals; exclude the forecast year.
+FORECAST_CLIM_YEARS = list(range(2001, 2025))
+PERCENTILE_BINS = [0, 10, 25, 50, 75, 90, 100]
+PERCENTILE_LABELS = ["0-10", "10-25", "25-50", "50-75", "75-90", "90-100"]
+
+SEAS5_ROOT = Path("/projects/0/ctdas/ruben/forecast/data/seas_processed/eu/2025")
+SEAS5_FILE_PATTERN = "{month:02d}/lt{lead}/det_EQM/seas_0.5deg_lt{lead}_ens{ens}_{year}{month:02d}.nc"
+SIB4_FORECAST_FILE_PATTERN = "qsib_{year}{month:02d}_ens{ens}.lu.qp3.nc"
+
+# 'leads' maps each forecast month to its SEAS5 lead time.
+SEAS5_INITIALISATIONS = {
+    "feb2025": {
+        "init_month": 2,
+        "leads": {2: 1, 3: 2, 4: 3, 5: 4, 6: 5, 7: 6, 8: 7},
+        "sib4_dir": Path("/projects/0/ctdas/ruben/forecast/sib/run_global/run/output/"
+                         "EU/sib4_seas_202502_202508_22894176/all"),
+        "sib4_pre_season_from_forecast": True,
+    },
+    "jun2025": {
+        "init_month": 6,
+        "leads": {6: 1, 7: 2, 8: 3},
+        "sib4_dir": Path("/projects/0/ctdas/ruben/forecast/sib/run_global/run/output/"
+                         "EU/sib4_seas_202506_202508_22343142/all"),
+        "sib4_pre_season_from_forecast": False,
+    },
+}
+
+# Raw SEAS5 file names, not a separate predictor selection.
+SEAS5_VARIABLES = {
+    "t2m": ["tm", "t2m"],
+    "d2m": ["d2m"],
+    "tp": ["tp"],
+    "windspeed": ["spdm", "windspeed"],
+}
+SEAS5_UNIT_FACTORS = {"tp": 1.0}
+SEAS5_TMAX = "monthly_mean"
+
+EXPERIMENT_NAME = build_experiment_name(globals())
+
+print(f"Starting experiment: {EXPERIMENT_NAME}, with settings from {__file__}")
+
+for key in (
+    "EXPERIMENT_NAME",
+    "RUN_SEAS5_FORECAST",
+    "USE_SIB4",
+    "OVERWRITE_CACHE",
+    "OVERWRITE_MODEL",
+    "CLUSTER_TO_MODEL",
+    "TRAIN_YEARS",
+    "TEST_YEARS",
+    "EVALUATION_YEAR",
+    "TARGET_FIRE_MONTHS",
+    "ERA5_PREDICTORS",
+    "SEARCH_METHOD",
+    "N_PARAMETER_CANDIDATES",
+    "TUNING_SCHEME",
+    "TUNING_METRIC",
+    "RUN_SHAP",
+    "RUN_DATA_DIAGNOSTICS",
+):
+    print(f" > {key}: {globals()[key]!r}")
+
+if RUN_SEAS5_FORECAST:
+    for key in (
+        "FORECAST_YEAR", "FORECAST_ENSEMBLES", "FORECAST_CLIM_YEARS",
+        "PERCENTILE_BINS", "PERCENTILE_LABELS", "SEAS5_ROOT",
+        "SEAS5_FILE_PATTERN", "SIB4_FORECAST_FILE_PATTERN",
+        "SEAS5_INITIALISATIONS", "SEAS5_VARIABLES", "SEAS5_UNIT_FACTORS",
+        "SEAS5_TMAX",
+    ):
+        print(f" > {key}: {globals()[key]!r}")
+
+if USE_SIB4:
+    print(f" > SIB4_PREDICTORS: {SIB4_PREDICTORS_BY_CLUSTER[CLUSTER_TO_MODEL]!r}")

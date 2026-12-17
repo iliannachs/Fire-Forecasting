@@ -5,11 +5,19 @@ from pathlib import Path
 
 from exec.cache import settings_fingerprint
 
-# Settings that do not influence the scientific result and are therefore
-# excluded from the consistency check of an existing experiment folder.
-NON_SCIENTIFIC = {
+# Settings that do not affect the trained model and are therefore excluded
+# from the consistency check of an existing model experiment.
+NON_MODEL_SETTINGS = {
     "EXPERIMENT_NAME", "PROJECT_ROOT", "OUTPUT_DIR", "CACHE_DIR",
     "EXPERIMENTS_DIR", "OVERWRITE_CACHE", "OVERWRITE_MODEL", "RUN_SHAP",
+    "MANUAL_EXPERIMENT_NAME",
+    "RUN_DATA_DIAGNOSTICS", "DIAGNOSTICS_REFERENCE_YEARS",
+    "DIAGNOSTICS_COMPARISON_YEAR",
+    "RUN_SEAS5_FORECAST", "FORECAST_YEAR", "FORECAST_ENSEMBLES",
+    "FORECAST_CLIM_YEARS", "PERCENTILE_BINS", "PERCENTILE_LABELS",
+    "SEAS5_ROOT", "SEAS5_FILE_PATTERN", "SIB4_FORECAST_FILE_PATTERN",
+    "SEAS5_INITIALISATIONS", "SEAS5_VARIABLES", "SEAS5_UNIT_FACTORS",
+    "SEAS5_TMAX",
 }
 
 
@@ -21,6 +29,8 @@ def collect_settings(settings):
     info.setdefault("TUNING_METRIC", "annual_r2")
     info.setdefault("TUNING_FIRST_VALIDATION_YEAR", 2010)
     info.setdefault("TUNING_BUFFER_YEARS", 1)
+    info.setdefault("N_OPTIMIZATIONS", 1)
+    info.setdefault("SEARCH_METHOD", "random")
 
     sib_by_cluster = info.pop("SIB4_PREDICTORS_BY_CLUSTER")
     info["SIB4_PREDICTORS_USED"] = (
@@ -50,7 +60,13 @@ class Experiment:
         self.dir.mkdir(parents=True, exist_ok=True)
 
         self.info = collect_settings(settings)
-        fingerprint_info = {k: v for k, v in self.info.items() if k not in NON_SCIENTIFIC}
+        fingerprint_info = {
+            k: v for k, v in self.info.items() if k not in NON_MODEL_SETTINGS
+        }
+        if self.info["SEARCH_METHOD"] == "random":
+            fingerprint_info.pop("SEARCH_METHOD")
+        if self.info["N_OPTIMIZATIONS"] == 1:
+            fingerprint_info.pop("N_OPTIMIZATIONS")
         # Experiments created before the tuning options existed stay valid as long as
         # the original tuning is used; the extra options only count when they matter.
         if self.info["TUNING_SCHEME"] == "original":
@@ -83,7 +99,7 @@ class Experiment:
         if stored != self.fingerprint:
             raise RuntimeError(
                 f"Experiment folder {self.dir} was created with different settings.\n"
-                "Choose a new EXPERIMENT_NAME in settings.py, or set "
+                "Choose a new MANUAL_EXPERIMENT_NAME or set "
                 "OVERWRITE_MODEL = True to retrain and overwrite it."
             )
 

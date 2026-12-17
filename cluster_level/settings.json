@@ -1,0 +1,5 @@
+{
+  "source": "../outputs/experiments/era5_baseline_forward/cluster_0",
+  "output": "results",
+  "n_parameter_candidates": 40
+}
