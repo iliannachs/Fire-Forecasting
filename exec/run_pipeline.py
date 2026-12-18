@@ -29,6 +29,7 @@ from exec.evaluation.evaluator import Evaluator  # noqa: E402
 from exec.evaluation.explainer import Explainer  # noqa: E402
 from exec.experiment import Experiment  # noqa: E402
 from exec.model.predictor import Predictor  # noqa: E402
+from exec.model.predictor_selector import PredictorSelector  # noqa: E402
 from exec.model.trainer import ModelTrainer  # noqa: E402
 from exec.preprocessing.preprocessor import Preprocessor  # noqa: E402
 from exec.visualization.plotter import Plotter  # noqa: E402
@@ -40,6 +41,25 @@ def main():
     experiment = Experiment(settings)
     print(f"Experiment: {settings.EXPERIMENT_NAME}  ->  {experiment.dir}")
 
+    enabled = getattr(settings, "VARIABLE_SELECTOR", False)
+    if not isinstance(enabled, bool):
+        raise ValueError("VARIABLE_SELECTOR must be a boolean.")
+    has_selection = (
+        Path(experiment.path("predictor_selection.json")).exists()
+        or Path(experiment.path("predictor_selection_running.json")).exists()
+    )
+    selection_active = enabled or has_selection
+    trainer = ModelTrainer(settings, experiment)
+    selector = PredictorSelector(settings, experiment, trainer) if selection_active else None
+    if selection_active and not getattr(settings, "SELECTOR_COMMON_CASES", False):
+        raise ValueError("Predictor selection requires SELECTOR_COMMON_CASES=True.")
+    if selection_active and settings.RUN_SEAS5_FORECAST:
+        raise ValueError(
+            "SEAS5 forecasts for selected candidate pools are not yet supported: "
+            "daily predictors and common-case forecast masks need matching inputs. "
+            "Set RUN_SEAS5_FORECAST=False for this selection experiment."
+        )
+
     cache = DiskCache(settings.CACHE_DIR, overwrite=settings.OVERWRITE_CACHE)
 
     # 1.-2. Read and preprocess (burned area grid, clusters, predictors, pixel tables)
@@ -49,11 +69,44 @@ def main():
     if getattr(settings, "RUN_DATA_DIAGNOSTICS", False):
         fields, metadata = preprocessor.diagnostic_fields(predictors)
         DataVisualizer(settings, experiment.dir, fields, preprocessor.cluster, metadata).run()
-    df_train, df_test, df_eval, feature_cols = preprocessor.prepare_tables(predictors)
+    df_train, df_test, df_eval, feature_cols = preprocessor.prepare_tables(
+        predictors,
+        coverage_path=experiment.path("selection_coverage.csv") if selection_active else None,
+    )
 
     # 3. Hyperparameter tuning + model for independent test-period evaluation
-    trainer = ModelTrainer(settings, experiment)
-    model, best_result = trainer.train(df_train, feature_cols)
+    selection = None
+    if selector is not None:
+        selection = selector.load(feature_cols)
+        if selection is None:
+            if not enabled:
+                raise RuntimeError("Predictor selection was expected but no saved result was found.")
+            if Path(experiment.path("xgb_model.json")).exists():
+                raise RuntimeError("A model already exists; use a new experiment for selection.")
+            meteo = list(settings.ERA5_PREDICTORS)
+            from exec.preprocessing.daily_era5_predictors import feature_names
+
+            daily_names = feature_names(settings.DAILY_ERA5_SETTINGS)
+            daily_subset = getattr(settings, "DAILY_ERA5_FEATURES", None)
+            if daily_subset is not None:
+                unknown = sorted(set(daily_subset) - set(daily_names))
+                if unknown:
+                    raise ValueError(f"Unknown DAILY_ERA5_FEATURES: {unknown}")
+                if len(daily_subset) != len(set(daily_subset)):
+                    raise ValueError("DAILY_ERA5_FEATURES contains duplicate names.")
+                daily_names = list(daily_subset)
+            meteo += daily_names
+            sib4 = list(settings.SIB4_PREDICTORS_BY_CLUSTER[settings.CLUSTER_TO_MODEL]) \
+                if settings.USE_SIB4 else []
+            if meteo + sib4 != feature_cols:
+                raise ValueError("Prepared predictor order does not match the candidate pools.")
+            selection = selector.select(df_train, meteo, sib4)
+        feature_cols = selection["features"]
+        print("Selected predictors:", feature_cols)
+    model, best_result = trainer.train(
+        df_train, feature_cols,
+        selected_result=selection["best_result"] if selection is not None else None,
+    )
 
     # 4. Predictions for training, test and evaluation years
     predictor = Predictor(model, feature_cols)

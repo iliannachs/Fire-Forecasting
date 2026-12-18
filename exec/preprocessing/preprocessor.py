@@ -56,11 +56,24 @@ def parse_label(label):
     return "_".join(parts[:-1]), parts[-1]
 
 
-def build_pft_field_from_nlu(ds, varname, target_refnum):
-    """Area-weighted sum of a land-unit variable over all land units of one PFT."""
+def build_pft_field_from_nlu(ds, varname, target_refnum, require_valid=False):
+    """Area-weighted sum of a land-unit variable over all land units of one PFT.
+
+    An absent PFT is a valid zero contribution, not missing data.  A PFT that
+    is present but for which the variable itself is unavailable remains NaN.
+    """
     da = mask_fill_values(ds[varname])
     mask = ds["lu_pref"] == target_refnum
-    return (da * ds["lu_area"]).where(mask).sum("nlu", skipna=True)
+    weighted = (da * ds["lu_area"]).where(mask)
+    result = weighted.sum(
+        "nlu", skipna=True, min_count=1 if require_valid else None
+    )
+    pft_present = mask.any("nlu")
+    if require_valid:
+        result = result.where(pft_present, np.nan)
+    else:
+        result = result.where(pft_present, 0.0)
+    return result
 
 
 def to_latlon_grid(da_land, ds_sib):
@@ -359,7 +372,10 @@ class Preprocessor:
                         f"SiB4 predictor {label}: variable or PFT code unavailable"
                     )
 
-                da_land = build_pft_field_from_nlu(ds_sib, sib_var, pft_lookup[pft_code])
+                da_land = build_pft_field_from_nlu(
+                    ds_sib, sib_var, pft_lookup[pft_code],
+                    require_valid=False,
+                )
                 da_grid = to_latlon_grid(da_land, ds_sib)
                 da_grid = da_grid.sel(
                     lon=slice(s.IBERIA_LON_MIN, s.IBERIA_LON_MAX),
@@ -450,7 +466,7 @@ class Preprocessor:
     # ------------------------------------------------------------
     # 5. Pixel tables
     # ------------------------------------------------------------
-    def _build_pixel_table(self, only_years, predictors, feature_cols):
+    def _build_pixel_table(self, only_years, predictors, feature_cols, coverage=None):
         """One row per grid cell and year of the modelled cluster."""
         rows = []
 
@@ -471,6 +487,8 @@ class Preprocessor:
 
             missing = [v for v in feature_cols if v not in data_vars]
             if missing:
+                if coverage is not None:
+                    raise ValueError(f"Missing predictor years for {year}: {missing}")
                 print(f"Skipping {year}: missing {missing}")
                 continue
 
@@ -481,6 +499,18 @@ class Preprocessor:
                 .reset_index()
             )
             df_year["year"] = year
+            if coverage is not None:
+                cluster = df_year[df_year["cluster"] == self.s.CLUSTER_TO_MODEL]
+                valid = cluster[["burned_area"] + feature_cols].replace(
+                    [np.inf, -np.inf], np.nan
+                )
+                complete = valid.notna().all(axis=1)
+                for name in ["burned_area"] + feature_cols:
+                    coverage.append({
+                        "year": year, "feature": name, "cluster_rows": len(cluster),
+                        "missing_rows": int(valid[name].isna().sum()),
+                        "common_complete_rows": int(complete.sum()),
+                    })
             rows.append(df_year)
 
         if not rows:
@@ -488,8 +518,9 @@ class Preprocessor:
 
         df = pd.concat(rows, ignore_index=True)
         df = df[["year", "lat", "lon", "cluster", "burned_area"] + feature_cols]
-        df = df.replace([np.inf, -np.inf], np.nan).dropna()
+        df = df.replace([np.inf, -np.inf], np.nan)
         df = df[np.isfinite(df["cluster"])].copy()
+        df = df[np.isfinite(df["burned_area"])].copy()
         df["cluster"] = df["cluster"].astype(int)
         df = df[df["cluster"] == self.s.CLUSTER_TO_MODEL].copy()
 
@@ -508,6 +539,14 @@ class Preprocessor:
 
         predictors = {}
         predictors.update(self.meteorology())
+        if hasattr(s, "DAILY_ERA5_SETTINGS"):
+            from exec.preprocessing.daily_era5_predictors import DailyEra5Predictors
+
+            daily = DailyEra5Predictors(s, self).fields()
+            duplicate = set(predictors) & set(daily)
+            if duplicate:
+                raise ValueError(f"Predictor names used by monthly and daily ERA5: {duplicate}")
+            predictors.update(daily)
         sib = self.sib4()
         duplicate = set(predictors) & set(sib)
         if duplicate:
@@ -519,14 +558,25 @@ class Preprocessor:
             raise ValueError("No predictors selected in settings.py.")
         return predictors
 
-    def prepare_tables(self, predictors):
+    def prepare_tables(self, predictors, coverage_path=None):
         """Build the model tables from prepared fields."""
         s = self.s
         feature_cols = list(predictors)
 
-        df_train = self._build_pixel_table(set(s.TRAIN_YEARS), predictors, feature_cols)
-        df_test = self._build_pixel_table(set(s.TEST_YEARS), predictors, feature_cols)
-        df_eval = self._build_pixel_table({s.EVALUATION_YEAR}, predictors, feature_cols)
+        coverage = [] if coverage_path is not None else None
+        df_train = self._build_pixel_table(set(s.TRAIN_YEARS), predictors, feature_cols, coverage)
+        df_test = self._build_pixel_table(set(s.TEST_YEARS), predictors, feature_cols, coverage)
+        df_eval = self._build_pixel_table({s.EVALUATION_YEAR}, predictors, feature_cols, coverage)
+        if coverage is not None:
+            pd.DataFrame(coverage).to_csv(coverage_path, index=False)
+            for label, frame, expected in (
+                ("training", df_train, set(s.TRAIN_YEARS)),
+                ("test", df_test, set(s.TEST_YEARS)),
+                ("evaluation", df_eval, {s.EVALUATION_YEAR}),
+            ):
+                missing = expected - set(frame["year"])
+                if missing:
+                    raise ValueError(f"No common complete {label} cases in years {sorted(missing)}.")
 
         print("\nFeatures used:")
         for f in feature_cols:

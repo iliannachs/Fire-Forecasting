@@ -1,0 +1,10 @@
+#!/bin/bash
+#SBATCH -p genoa
+#SBATCH -t 11:30:00
+#SBATCH -n 1
+
+module purge
+module load 2023sib4
+
+#./clean_empty_dirs.sh
+python plot_input_timeseries.py

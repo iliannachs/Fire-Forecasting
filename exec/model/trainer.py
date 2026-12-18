@@ -160,7 +160,7 @@ class ModelTrainer:
             if year >= s.TUNING_FIRST_VALIDATION_YEAR
         ]
 
-    def tune(self, df_train, feature_cols):
+    def tune(self, df_train, feature_cols, save=True):
         """
         Search PARAM_DISTRIBUTIONS, ranking candidates by the configured
         annual regional validation score.
@@ -199,8 +199,9 @@ class ModelTrainer:
             "best_validation_annual_rmse": best_result["validation_annual_rmse"],
             "best_pooled_validation_skill_vs_mean": best_result["pooled_validation_skill_vs_mean"],
         }
-        self._save_search(search_results, best)
-        if self.n_optimizations > 1:
+        if save:
+            self._save_search(search_results, best)
+        if save and self.n_optimizations > 1:
             with open(self.exp.path("tuning_distributions.json"), "w") as f:
                 json.dump(distribution_history, f, indent=2)
         return best
@@ -424,7 +425,7 @@ class ModelTrainer:
     # ------------------------------------------------------------
     # final model
     # ------------------------------------------------------------
-    def train(self, df_train, feature_cols):
+    def train(self, df_train, feature_cols, selected_result=None):
         """
         Returns (model, best_result). Loads the stored model when present
         (and OVERWRITE_MODEL is False), otherwise tunes and fits on all
@@ -437,9 +438,18 @@ class ModelTrainer:
             print(f"[model] loading stored model {model_path}")
             model = XGBRegressor()
             model.load_model(model_path)
+            if selected_result is not None:
+                if model.get_booster().feature_names != list(feature_cols):
+                    raise ValueError("Stored model feature order does not match predictor selection.")
+                if self._load_best()["params"] != selected_result["params"]:
+                    raise ValueError("Stored model parameters do not match predictor selection.")
             return model, self._load_best()
 
-        if os.path.exists(params_path) and not self.s.OVERWRITE_MODEL:
+        if selected_result is not None:
+            best_result = selected_result
+            with open(params_path, "w") as f:
+                json.dump(best_result, f, indent=2)
+        elif os.path.exists(params_path) and not self.s.OVERWRITE_MODEL:
             print("[model] reusing stored hyperparameters")
             best_result = self._load_best()
         else:

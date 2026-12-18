@@ -30,6 +30,7 @@ Fire-Forecasting-modular/
 ├── settings_baseline.py     # example: ERA5-only experiment
 ├── settings_baseline_hyperopt_rmse.py  # ERA5-only, Hyperopt, annual RMSE
 ├── settings_sib4.py         # example: ERA5 + SiB4 experiment
+├── settings_selector.py     # example: automatic forward predictor selection
 ├── .gitignore               # outputs/ is not tracked
 ├── exec/
 │   ├── run_pipeline.py      # entry point; connects the stages
@@ -37,7 +38,9 @@ Fire-Forecasting-modular/
 │   ├── experiment.py        # experiment folder + settings snapshot
 │   ├── data/reader.py                  # DataReader
 │   ├── preprocessing/preprocessor.py   # Preprocessor
+│   ├── preprocessing/daily_era5_predictors.py # hourly ERA5-derived features
 │   ├── model/trainer.py                # ModelTrainer
+│   ├── model/predictor_selector.py     # optional forward predictor selection
 │   ├── model/predictor.py              # Predictor
 │   ├── evaluation/evaluator.py         # Evaluator
 │   ├── forecast/
@@ -64,6 +67,166 @@ Fire-Forecasting-modular/
 | 6 | `Plotter` | Importance plots and observed-vs-predicted annual totals. |
 | 7 | `Explainer` | Optional SHAP analysis of the training-period model on the test years (`RUN_SHAP`). |
 | 8 | `SeasonalForecaster` | Optional SEAS5 ensemble forecast using the trained model (`RUN_SEAS5_FORECAST`). |
+
+## Automatic predictor selection
+
+The pipeline can optionally run training-only forward predictor selection before
+it fits the final model. Enable it with `VARIABLE_SELECTOR = True` in a settings
+module, for example:
+
+```bash
+python exec/run_pipeline.py settings_selector
+```
+
+`settings_selector.py` demonstrates a cluster-0 forward-selection run. It uses
+monthly ERA5 predictors, 17 ERA5 features derived from hourly land-point data,
+and a configured pool of SiB4 predictors. The selector is **not** an independent
+model-fitting mode: it repeatedly calls the normal `ModelTrainer`, so the same
+search method, tuning scheme, tuning metric, parameter distribution and random
+seed are used for every candidate feature set.
+
+### Selection workflow
+
+1. `Preprocessor.prepare_fields()` prepares monthly ERA5 fields, hourly-derived
+   ERA5 fields when `DAILY_ERA5_SETTINGS` is present, and the configured SiB4
+   fields. It then builds pixel-year training, test and evaluation tables.
+2. `PredictorSelector` first considers meteorological candidates. After an
+   meteorological selection is complete, it considers SiB4 candidates on top
+   of that meteorological selection.
+3. For every eligible candidate, the selector appends it to the current ordered
+   feature list and runs the existing hyperparameter search for that complete
+   feature set. Candidate searches use only `TRAIN_YEARS`; no test or evaluation
+   observations are used to select predictors or hyperparameters.
+4. Candidates are skipped if their absolute Pearson correlation with an already
+   selected feature is greater than `0.9`, calculated across the training
+   cell-year table. Constant candidate or selected series are not treated as
+   correlated.
+5. The first meteorological predictor is the candidate with the lowest tuned
+   validation annual RMSE. After that, the selector keeps a candidate only if
+   it lowers RMSE by at least `SELECTOR_MIN_IMPROVEMENT` relative to the current
+   model. This rule is:
+
+   $$
+   \frac{RMSE_{current} - RMSE_{candidate}}{RMSE_{current}} \geq
+   SELECTOR\_MIN\_IMPROVEMENT
+   $$
+
+   The default value is `0.01` (1%). The new selection becomes the baseline
+   for the next step. The SiB4 stage starts from the selected meteorological
+   model.
+6. Selection stops when no eligible candidate passes the threshold or when the
+   meteorological/SiB4 stage reaches its configured maximum of eight predictors.
+   The selected feature names, tuned parameters and search result are then passed
+   to the normal training, test-prediction, evaluation and final-refit stages.
+
+Thus the workflow is:
+
+```text
+prepare monthly ERA5 + daily-derived ERA5 + SiB4 fields
+            -> build training-only table
+            -> tune each candidate feature set
+            -> rank by training-validation annual RMSE
+            -> skip correlated candidates
+            -> retain features meeting the 1% relative improvement rule
+            -> train and evaluate the final selected model
+```
+
+### Hyperparameter searches during selection
+
+The selector does not use the legacy fixed XGBoost settings. For every candidate
+feature set it calls `ModelTrainer.tune()` with the configured `SEARCH_METHOD`:
+
+- `SEARCH_METHOD = "random"` samples the discrete lists in
+  `PARAM_DISTRIBUTIONS` using `RANDOM_STATE`. Staged search is available with
+  `N_OPTIMIZATIONS > 1`.
+- `SEARCH_METHOD = "hyperopt"` uses TPE and `N_PARAMETER_CANDIDATES` as the
+  total trial budget. Hyperopt can use discrete choices and continuous or
+  integer distributions. `N_OPTIMIZATIONS > 1` is not supported with Hyperopt.
+
+The candidate set is ranked using `TUNING_METRIC = "annual_r2"` or
+`"annual_rmse"` and the selected `TUNING_SCHEME` (`original`, `pooled`,
+`yearly_forward`, or `leave_one_year_out`). Selection is substantially
+more expensive than a normal run because each eligible candidate set requires a
+complete configured hyperparameter search across all validation folds.
+Because predictor selection and hyperparameter tuning repeatedly use the same
+training-validation folds, the resulting score is a selection-validation score,
+not an independent test score. The 2020–2024 test period and 2025 evaluation
+period remain independent of feature and parameter choice.
+
+See **Hyperparameter search methods** and **Hyperparameter tuning schemes**
+below for details of trial budgets, staged search, folds and annual scoring.
+
+### Daily ERA5 candidates
+
+When `DAILY_ERA5_SETTINGS` is present, the preprocessor derives hourly ERA5
+features for May–August and for the configured 30-day antecedent period:
+
+- mean and maximum of JJA daily maximum temperature;
+- JJA counts at temperature thresholds;
+- JJA precipitation sum, dry days and maximum dry spell;
+- hot-dry days;
+- mean and maximum JJA VPD;
+- VPD threshold counts;
+- mean and maximum JJA wind;
+- antecedent precipitation and temperature summaries;
+- dry-spell state at the start of JJA.
+
+Files are cached separately by year in `outputs/cache/daily_era5__<hash>.pkl`.
+With `OVERWRITE_CACHE = True`, the hourly files are reopened and recomputed for
+all years. With `OVERWRITE_CACHE = False`, existing yearly cache entries are
+loaded. Missing daily ERA5 data for the JJA season or antecedent period raises
+an explicit error rather than silently filling gaps.
+
+### Common cases and coverage
+
+When `SELECTOR_COMMON_CASES = True`, candidate comparisons use only complete
+pixel-years for the current candidate pool. Required selector settings are:
+
+- `SELECTOR_MIN_IMPROVEMENT = 0.01`
+- `SELECTOR_DUP_R = 0.9`
+- `SELECTOR_MAX_METEO = 8`
+- `SELECTOR_MAX_SIB = 8`
+- `SELECTOR_COMMON_CASES = True`
+
+`selection_coverage.csv` reports cluster rows, missing rows and common complete
+rows for each feature and year. Inspect this file before scientific use:
+missing source fields or incomplete monthly/daily coverage can reduce the
+training table unevenly. Candidate models are also not compared in the same
+frame if their common complete cases differ.
+
+### Saved selection reuse and compatibility
+
+A completed selection is saved in the experiment folder as:
+
+- `predictor_selection.json`: completed selection fingerprint, candidate pool, ordered selected features and winning tuning result.
+- `selection_path.csv`: selected feature and relative RMSE improvement at each selection step.
+- `selection_all_candidates.csv`: candidates attempted by each step, including correlation skips and tuned validation RMSEs.
+- `selection_coverage.csv`: row and missingness coverage for each candidate feature and training year.
+
+`VARIABLE_SELECTOR=True` runs selection if no compatible completed selection is
+saved. A compatible selection is reused instead of repeating the expensive
+search. `VARIABLE_SELECTOR=False` does not discard or change a saved selection,
+and may reuse it from the same experiment. If no saved selection exists, an
+experiment with selection disabled keeps the normal configured-predictor
+behavior.
+
+The selection switch and coverage settings do not change the experiment name or
+trained-model fingerprint. A saved selection with an incompatible fingerprint,
+candidate pool, feature order or model parameters is rejected explicitly.
+An interrupted selection raises an error and requires a new experiment name.
+`OVERWRITE_MODEL` controls model/hyperparameter overwrite behavior; it must not
+be used to silently restart a completed or interrupted selection.
+
+### SEAS5 and selected predictors
+
+Predictor selection is currently incompatible with
+`RUN_SEAS5_FORECAST = True`. The pipeline stops with an explicit error when both
+are active because the current forecast reader does not yet provide matching
+forecast fields and common-case validity masks for monthly ERA5,
+hourly-derived ERA5 and SiB4 candidate predictors. Daily extremes and spells
+cannot be reconstructed from monthly forecast means, so forecast support must
+be added with matching temporal definitions before selected daily predictors
+can be applied to SEAS5 ensemble data.
 
 ## Optional SEAS5 seasonal forecast
 
@@ -158,6 +321,12 @@ Only UPPERCASE names are used. Main groups:
   - `SIB4_PREDICTORS_BY_CLUSTER = {cluster: {label: {...}}}`, where the label is `<sib4 variable>_<PFT>`, e.g. `cwt_stem_enf`.
   - `months` is the lag window (e.g. `[6, 7, 8]` = JJA, `[4, 5]` = April–May). The same variable can be used several times under different names with `"variable": "t2m"`.
   - The available ERA5 and SiB4 variables and PFT codes are listed as comments in the file.
+- **Predictor selection**:
+  `VARIABLE_SELECTOR`, `SELECTOR_MIN_IMPROVEMENT`, `SELECTOR_DUP_R`,
+  `SELECTOR_MAX_METEO`, `SELECTOR_MAX_SIB`, `SELECTOR_COMMON_CASES`,
+  `HOURLY_ERA5_DIR`, `HOURLY_ERA5_PATTERN`, and `DAILY_ERA5_SETTINGS`.
+  Selection is blocked when `RUN_SEAS5_FORECAST=True` until matching forecast
+  definitions are implemented.
 - **Diagnostics**: `RUN_SHAP` switches the SHAP analysis on or off.
 - **SEAS5 forecast**: `RUN_SEAS5_FORECAST`, `FORECAST_YEAR`,
   `FORECAST_ENSEMBLES`, `FORECAST_CLIM_YEARS`, `SEAS5_ROOT`,

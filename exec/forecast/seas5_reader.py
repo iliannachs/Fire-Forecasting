@@ -375,3 +375,68 @@ class Seas5Reader:
             return result
         finally:
             ds.close()
+
+    def daily_fields(self, init, ens, names):
+        """Derive historical-style daily ERA5 features from SEAS5 hourly fields."""
+        from exec.preprocessing.daily_era5_predictors import (
+            DailyEra5Predictors,
+            seasonal_features,
+        )
+
+        config = getattr(self.s, "DAILY_ERA5_SETTINGS", None)
+        if config is None:
+            raise MissingForecastData("DAILY_ERA5_SETTINGS is not configured")
+
+        init_month = int(init["init_month"])
+        forecast_months = sorted(set(init["leads"]))
+        parts = []
+
+        if init_month == 6:
+            historical = DailyEra5Predictors(
+                self.s, self.pre
+            ).historical_daily_fields(self.s.FORECAST_YEAR)
+            parts.append(historical.sel(time=historical.time.dt.month == 5))
+            months_to_read = [month for month in forecast_months if month >= 6]
+        elif init_month == 2:
+            months_to_read = [month for month in (5, 6, 7, 8) if month in forecast_months]
+        else:
+            months_to_read = [month for month in forecast_months if month >= init_month]
+
+        for month in months_to_read:
+            ds = self._open_month(self.seas5_path(init, month, ens), month)
+            try:
+                t = self._raw(ds, "t2m").load()
+                d = self._raw(ds, "d2m").load()
+                wind = self._raw(ds, "windspeed").load()
+                rain = self._raw(ds, "tp").load()
+
+                t_daily = t.resample(time="1D").mean(skipna=False)
+                d_daily = d.resample(time="1D").mean(skipna=False)
+                t_c = t_daily - 273.15
+                d_c = d_daily - 273.15
+                es = 0.6108 * np.exp(17.27 * t_c / (t_c + 237.3))
+                ea = 0.6108 * np.exp(17.27 * d_c / (d_c + 237.3))
+
+                forecast_daily = xr.Dataset({
+                    "tmax": t.resample(time="1D").max(skipna=False),
+                    "tp": rain.resample(time="1D").sum(skipna=False) * 3600.0,
+                    "wind": wind.resample(time="1D").mean(skipna=False),
+                    "vpd": (es - ea).clip(min=0),
+                })
+                parts.append(forecast_daily)
+            finally:
+                ds.close()
+
+        if not parts:
+            raise MissingForecastData("No daily SEAS5 or historical antecedent fields")
+        daily = xr.concat(parts, dim="time").sortby("time")
+        derived = seasonal_features(daily, self.s.FORECAST_YEAR, config)
+
+        out = {}
+        for name in names:
+            if name not in derived:
+                raise MissingForecastData(f"Unknown daily ERA5 forecast feature '{name}'")
+            out[name] = self.pre._align_to_burn_grid(
+                derived[name].isel(time=0)
+            ).load()
+        return out

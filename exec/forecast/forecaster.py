@@ -97,6 +97,9 @@ class SeasonalForecaster:
     def _predictor_specs(self):
         s = self.s
         specs = {n: {**sp, "kind": "era5"} for n, sp in s.ERA5_PREDICTORS.items()}
+        if hasattr(s, "DAILY_ERA5_FEATURES"):
+            for name in s.DAILY_ERA5_FEATURES:
+                specs[name] = {"kind": "era5_daily", "months": [6, 7, 8]}
         if s.USE_SIB4:
             for n, sp in s.SIB4_PREDICTORS_BY_CLUSTER.get(s.CLUSTER_TO_MODEL, {}).items():
                 specs[n] = {**sp, "kind": "sib4"}
@@ -115,7 +118,9 @@ class SeasonalForecaster:
             in_fc = months <= fc_months
             disjoint = not (months & fc_months)
 
-            if sp["kind"] == "era5" and in_fc:
+            if sp["kind"] == "era5_daily":
+                source = "seas5_daily"
+            elif sp["kind"] == "era5" and in_fc:
                 source = "seas5"
             elif sp["kind"] == "sib4" and (in_fc or (pre_season and min(months) >= init_month)):
                 source = "sib4_forecast"
@@ -180,6 +185,7 @@ class SeasonalForecaster:
                 list(map(float, self.pre.burn_05.lon.values))]
         fields = {}
         for source, read in (("seas5", self.reader.met_fields),
+                             ("seas5_daily", self.reader.daily_fields),
                              ("sib4_forecast", self.reader.sib4_fields)):
             names = plan.loc[plan["source"] == source, "feature"].tolist()
             if not names:

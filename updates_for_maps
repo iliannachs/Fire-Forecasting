@@ -1,0 +1,6 @@
+updates:
+- add borders
+- show anomalies: ERA - clim, seas - clim, and not clim anymore.
+- show anom for maps and timeseries
+- make map, ts into 1 fig.
+- something goes wrong with wind: probably in monthly mean u10 and v10 vs daily mean etc.
